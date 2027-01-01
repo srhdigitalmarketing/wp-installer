@@ -299,6 +299,42 @@ class WebActivationTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in self.runner.call_args_list],
                          [["nginx", "-t"], ["systemctl", "reload", "nginx"]])
 
+    def test_managed_group_health_failure_restores_every_vhost_and_enabled_link(self):
+        first = copy.deepcopy(SITE)
+        second = {**SITE, 'id': 'second-123456', 'primary': 'second.example.com',
+                  'root': '/var/www/wpi/second-123456/public', 'secondary': []}
+        self.web.write_managed_sites([first, second])
+        baseline = {path.name: path.read_bytes() for path in self.web.available.iterdir()}
+        self.runner.reset_mock()
+        new_first = {**first, 'primary': 'new.example.com'}
+        verified = []
+
+        def fail_health():
+            verified.append(True)
+            self.assertEqual(self.runner.call_count, 2)
+            self.assertIn('new.example.com',
+                          (self.web.available / f'wpi-{first["id"]}.conf').read_text())
+            raise RuntimeError('Local HTTP nonce probe failed')
+
+        with self.assertRaisesRegex(RuntimeError, 'nonce probe'):
+            self.web.write_managed_sites([new_first, second], verify=fail_health)
+        self.assertEqual(verified, [True])
+        self.assertEqual({path.name: path.read_bytes() for path in self.web.available.iterdir()}, baseline)
+        for name in baseline:
+            self.assertTrue(os.path.samefile(self.web.enabled / name, self.web.available / name))
+        self.assertEqual(self.runner.call_count, 4)
+
+    def test_managed_group_success_runs_commit_callback_after_activation(self):
+        committed = []
+
+        def commit():
+            self.assertEqual(self.runner.call_count, 2)
+            self.assertTrue((self.web.available / f'wpi-{SITE["id"]}.conf').is_file())
+            committed.append('state-saved')
+
+        self.web.write_managed_sites([SITE], verify=commit)
+        self.assertEqual(committed, ['state-saved'])
+
     def local_plugin(self):
         content = self.base / "wordpress" / "wp-content"
         content.mkdir(parents=True, exist_ok=True)

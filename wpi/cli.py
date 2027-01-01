@@ -252,6 +252,35 @@ def file_editor_interactive(manager):
     show_file_editor(run_operation(manager.set_file_editor, identifier, enabled=mode == '1'))
 
 
+def show_network(report):
+    labels = {'ready': 'Siap', 'waiting_dns': 'Menunggu DNS domain',
+              'retry': 'Akan dicoba kembali otomatis', 'needs_ip': 'IP baru belum terdeteksi',
+              'disabled': 'Belum diaktifkan', 'waiting_setup': 'Menunggu setup WPI',
+              'pending': 'Menunggu kesiapan domain / SSL', 'unchecked': 'Menunggu pemeriksaan',
+              'issuing': 'Penerbitan SSL berlangsung', 'retry_ssl': 'SSL akan dicoba kembali otomatis'}
+    print('Jaringan VPS: ' + labels.get(report.get('status'), 'Perlu diperiksa') + '.')
+    print('IP saat ini: ' + (', '.join(report.get('current_ips', [])) or 'Belum terdeteksi') + '.')
+    if report.get('previous_ips'):
+        print('IP sebelumnya: ' + ', '.join(report['previous_ips']) + '.')
+    print('Sinkronisasi otomatis: ' + ('Aktif' if report.get('enabled') else 'Nonaktif') + '.')
+    for domain in report.get('domains', []):
+        print('  ' + domain['host'] + ': ' + labels.get(domain.get('status'), 'Perlu diperiksa') + '.')
+    if report.get('pending_domains'):
+        print('Domain belum siap: ' + ', '.join(report['pending_domains']) + '.')
+    if report.get('changed'):
+        print('Konfigurasi WPI disinkronkan.')
+    if report.get('backup'):
+        print('Backup konfigurasi: ' + str(report['backup']))
+
+
+def ip_change_interactive(manager):
+    print('Gunakan setelah IP baru diterapkan oleh penyedia VPS pada server yang sama.')
+    print('DNS A/AAAA domain perlu diarahkan ke IP baru pada provider DNS Anda.')
+    address = ask('IP baru (auto = deteksi otomatis)', 'auto')
+    show_network(run_operation(manager.change_server_ip,
+                               None if address.lower() == 'auto' else address))
+
+
 def menu(manager):
     choices = [
         ('1', 'Install WordPress otomatis'), ('2', 'Daftar situs & domain'),
@@ -265,6 +294,7 @@ def menu(manager):
         ('16', 'Auto repair situs / error 500'), ('17', 'PHP memory limit & upload size'),
         ('18', 'Optimalkan Redis & PHP'), ('19', 'Status / kelola cache Redis'),
         ('20', 'Editor file plugin / theme'),
+        ('21', 'Ganti IP VPS / sinkronisasi jaringan'),
         ('0', 'Keluar'),
     ]
     while True:
@@ -277,7 +307,7 @@ def menu(manager):
         for i in range(0, len(choices), 2):
             left = f'({choices[i][0]}) {choices[i][1]}'
             right = f'({choices[i+1][0]}) {choices[i+1][1]}' if i + 1 < len(choices) else ''
-            print(f'{left:<40}{right}')
+            print(left.ljust(max(40, len(left) + 2)) + right)
         print('=' * 78)
         choice = input('Masukkan nomor: ').strip()
         try:
@@ -337,6 +367,8 @@ def menu(manager):
                 redis_interactive(manager)
             elif choice == '20':
                 file_editor_interactive(manager)
+            elif choice == '21':
+                ip_change_interactive(manager)
             else:
                 print('Pilihan tidak dikenal.')
         except (ValueError, RuntimeError, OSError) as error:
@@ -383,6 +415,11 @@ def parser():
     commands.add_parser('optimize', help='Aktifkan Redis dan optimalkan PHP sesuai resource server.')
     commands.add_parser('redis-status', help='Status cache Redis per situs tanpa mengubah server.')
     commands.add_parser('performance-tick', help='Perintah internal timer resource Redis.')
+    commands.add_parser('ip-status', help='Lihat IP VPS dan status sinkronisasi jaringan tanpa perubahan.')
+    commands.add_parser('network-tick', help='Perintah internal sinkronisasi IP dan SSL otomatis.')
+    commands.add_parser('network-enable', help='Aktivasi sinkronisasi jaringan otomatis saat upgrade WPI.')
+    ip_change = commands.add_parser('ip-change', help='Sinkronisasi WPI setelah IP VPS yang sama diganti provider.')
+    ip_change.add_argument('address', nargs='?', help='IPv4/IPv6 publik baru; kosong untuk deteksi otomatis.')
     redis_enable = commands.add_parser('redis-enable', help='Aktifkan cache Redis untuk situs.')
     redis_enable.add_argument('site', nargs='?', help='ID/domain; kosong untuk seluruh situs aktif.')
     for name in ('redis-flush', 'redis-disable'):
@@ -457,6 +494,27 @@ def main(argv=None):
             return 0
         if command == 'redis-status':
             print(json.dumps(manager.redis_status(), ensure_ascii=False, sort_keys=True))
+            return 0
+        if command == 'ip-status':
+            show_network(manager.network_status())
+            return 0
+        if command == 'ip-change':
+            show_network(run_operation(manager.change_server_ip, args.address))
+            return 0
+        if command == 'network-enable':
+            print(json.dumps(run_operation(manager.enable_network), ensure_ascii=False, sort_keys=True))
+            return 0
+        if command == 'network-tick':
+            acquired = False
+            try:
+                with operation_lock():
+                    acquired = True
+                    report = manager.network_tick()
+            except ValueError:
+                if acquired:
+                    raise
+                report = {'skipped': 'operation-busy'}
+            print(json.dumps(report, ensure_ascii=False, sort_keys=True))
             return 0
         if command == 'performance-tick':
             acquired = False

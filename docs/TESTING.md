@@ -86,6 +86,21 @@ dipindahkan ke situs lain tidak boleh diaktifkan ulang oleh journal lama.
 
 ## Integrasi Ubuntu sekali pakai
 
+Sinkronisasi IP v1.8.0 diuji dengan alamat publik `/32` tambahan pada loopback VM
+sekali pakai. Fixture mengganti alamat tersebut tanpa mengubah interface utama
+runner, memulihkan virtual host WPI yang masih mengikat IP lama, dan memeriksa
+HTTP/HTTPS Primary, Alias, Redirect 301, serta autentikasi phpMyAdmin. Probe token
+HTTP lokal memakai server web sebenarnya; hanya hasil DNS/pemeriksaan publik
+untuk domain contoh yang disimulasikan. Config/metadata, URL WordPress,
+kredensial, dan sertifikat harus tetap utuh. Validasi yang gagal harus memulihkan
+seluruh konfigurasi web dan state IP. Alamat yang belum terpasang ditolak,
+pengulangan yang sudah sesuai tidak memicu reload, dan domain tertunda berubah
+siap melalui beberapa tick berbatas tiga domain per siklus tanpa meminta ulang
+sertifikat yang sudah ada.
+Timer jaringan juga harus aktif otomatis setelah setup/upgrade. State jaringan
+yang merupakan telemetry dikecualikan dari pembandingan byte status saat upgrade;
+metadata situs, kredensial dan kebijakan pengguna tetap dibandingkan.
+
 Editor file v1.7.0 diuji sebagai transaksi per situs: konstanta raw boolean,
 status config sebelum WordPress boot, blocker `DISALLOW_FILE_MODS`, idempotensi,
 rollback config/metadata, backup privat, dan penolakan path symlink. CLI status

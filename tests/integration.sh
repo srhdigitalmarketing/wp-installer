@@ -963,6 +963,178 @@ def verify_repair_and_php_settings(site):
         probe.unlink(missing_ok=True)
 
 
+def verify_same_vps_ip_change(site, peer):
+    """Real provider-style address changes, isolated to this disposable VM."""
+    from wpi.network import Network
+
+    previous_ip, replacement_ip, unassigned_ip = '93.184.216.34', '93.184.216.35', '93.184.216.36'
+    addresses = subprocess.run(['ip', '-j', 'address', 'show', 'dev', 'lo'],
+                               check=True, text=True, capture_output=True)
+    existing = {entry['local'] for interface in json.loads(addresses.stdout)
+                for entry in interface.get('addr_info', [])}
+    assert not existing.intersection((previous_ip, replacement_ip, unassigned_ip)), \
+        'The disposable fixture must not replace an existing address.'
+    for action in ('is-enabled', 'is-active'):
+        subprocess.run(['systemctl', action, '--quiet', 'wpi-network.timer'], check=True)
+    subprocess.run(['systemctl', 'stop', 'wpi-network.timer', 'wpi-network.service'], check=True)
+    network_state = manager.data / 'network.json'
+    original_state = network_state.read_bytes() if network_state.exists() else None
+    web = manager.web
+    primary_config = web.available / ('wpi-' + site['id'] + '.conf')
+    original_config = primary_config.read_bytes()
+    original_probe = Network._probe
+    public_ready = False
+
+    def public_dns(self, host):
+        return [replacement_ip if replacement_ip in self._assigned_ips() else previous_ip]
+
+    def static_probe(self, host, root, connect=None):
+        # Only public ownership/propagation for example.com is simulated.
+        # Every local check writes its nonce and uses the actual web server.
+        if connect is None:
+            return public_ready
+        if connect == unassigned_ip:
+            return False
+        return original_probe(self, host, root, connect=connect)
+
+    def managed_web_bytes():
+        return {path.name: path.read_bytes() for path in web.available.glob('wpi-*.conf')}
+
+    def immutable_site_bytes():
+        paths = [manager.data / group / (current['id'] + '.json')
+                 for current in (site, peer) for group in ('sites', 'credentials')]
+        paths += [Path(current['root']) / 'wp-config.php' for current in (site, peer)]
+        paths += [path for path in web.live.glob('*/*') if path.name in ('fullchain.pem', 'privkey.pem')]
+        return {str(path): path.read_bytes() for path in paths}
+
+    def routes_still_work():
+        for current in (manager.site(site['id']), manager.site(peer['id'])):
+            assert expected_request(current['primary'], 200)[0] == 200
+            verify_redirect(current['primary'], current['primary'], https=False)
+            for host in current.get('aliases', []):
+                assert expected_request(host, 200)[0] == 200
+            for host in current.get('secondary', []):
+                verify_redirect(host, current['primary'], https=False)
+                verify_redirect(host, current['primary'], https=True)
+        assert expected_request(pma, 401)[0] == 401
+        assert expected_request(pma, 200, auth=True)[0] == 200
+
+    protected = immutable_site_bytes()
+    urls = {key: manager.wp(site, 'option', 'get', key).stdout for key in ('home', 'siteurl')}
+    try:
+        subprocess.run(['ip', 'address', 'add', previous_ip + '/32', 'dev', 'lo'], check=True)
+        with mock.patch.object(Network, '_dns', public_dns), \
+             mock.patch.object(Network, '_probe', static_probe), \
+             mock.patch.object(WebStack, 'obtain_certificate',
+                               side_effect=AssertionError('Existing SSL must be reused after an IP change.')):
+            first = manager.change_server_ip(previous_ip)
+            assert previous_ip in first['current_ips']
+            assert first['pending_domains'], 'Uncertain public reachability should remain pending.'
+            # Pin one managed HTTP vhost to the prior address, leaving the
+            # main outbound interface and default route completely untouched.
+            content = primary_config.read_text()
+            if stack == 'nginx':
+                pinned = content.replace('listen 80;', 'listen ' + previous_ip + ':80;')
+            else:
+                pinned = content.replace('<VirtualHost *:80>', '<VirtualHost ' + previous_ip + ':80>')
+            assert pinned != content
+            web._atomic_file(primary_config, pinned.encode())
+            web.validate_reload()
+            subprocess.run(['ip', 'address', 'add', replacement_ip + '/32', 'dev', 'lo'], check=True)
+            subprocess.run(['ip', 'address', 'del', previous_ip + '/32', 'dev', 'lo'], check=True)
+
+            result = manager.change_server_ip(replacement_ip)
+            assert result['changed'] is True
+            assert replacement_ip in result['current_ips'] and previous_ip not in result['current_ips']
+            assert previous_ip in result['previous_ips']
+            assert previous_ip.encode() not in primary_config.read_bytes()
+            assert result['pending_domains']
+            backup = Path(result['backup'])
+            assert backup.is_dir() and backup.stat().st_mode & 0o777 == 0o700
+            assert (backup / primary_config.name).read_bytes() == pinned.encode()
+            assert all(path.stat().st_mode & 0o777 == 0o600
+                       for path in backup.rglob('*') if path.is_file())
+            routes_still_work()
+
+            validation = WebStack.validate_reload
+            with mock.patch.object(WebStack, 'validate_reload', autospec=True,
+                                   side_effect=validation) as reload_check:
+                repeated = manager.change_server_ip(replacement_ip)
+            assert repeated['changed'] is False
+            reload_check.assert_not_called()
+            stable_web, stable_state = managed_web_bytes(), network_state.read_bytes()
+            try:
+                manager.change_server_ip(unassigned_ip)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError('An unassigned IP without inbound proof was accepted.')
+            assert managed_web_bytes() == stable_web and network_state.read_bytes() == stable_state
+
+            # Harmless drift forces a real transaction. A failed local health
+            # callback must restore every vhost and the preceding journal.
+            normal = primary_config.read_bytes()
+            web._atomic_file(primary_config, normal + b'\n# Disposable network rollback marker\n')
+            web.validate_reload()
+            rollback_web, rollback_state = managed_web_bytes(), network_state.read_bytes()
+
+            def failed_local(self, host, root, connect=None):
+                return False if connect == '127.0.0.1' else static_probe(self, host, root, connect)
+
+            with mock.patch.object(Network, '_probe', failed_local):
+                try:
+                    manager.change_server_ip(replacement_ip)
+                except (RuntimeError, ValueError):
+                    pass
+                else:
+                    raise AssertionError('Failed local health did not reject the network transaction.')
+            assert managed_web_bytes() == rollback_web
+            assert network_state.read_bytes() == rollback_state
+            web._atomic_file(primary_config, normal)
+            web.validate_reload()
+
+            # Make only this disposable journal's retry timestamps due; do
+            # not change the OS clock, resolver, or runner's default routing.
+            public_ready = True
+            waiting = json.loads(network_state.read_text())
+            for pending in waiting.get('domains', {}).values():
+                pending['next_attempt'] = 0
+            core.atomic_json(network_state, waiting)
+            # Automatic jobs bound public work to three due hosts per tick;
+            # draining this private fixture does not advance the system clock.
+            for _ in range(len(waiting.get('domains', {})) + 1):
+                ready = manager.network_tick()
+                if not ready['pending_domains']:
+                    break
+            assert not ready['pending_domains'], ready
+            assert ready['status'] == 'ready', ready
+            routes_still_work()
+            assert immutable_site_bytes() == protected
+            for key, value in urls.items():
+                assert manager.wp(site, 'option', 'get', key).stdout == value
+            assert manager.wp(site, 'option', 'get', 'wpi_repair_sentinel').stdout.strip() == 'keep-database-content'
+            status = subprocess.run(['/usr/local/bin/wpi', 'ip-status'], check=True,
+                                    text=True, capture_output=True)
+            assert replacement_ip in status.stdout
+            print('Same-VPS IP change passed: real assigned /32 addresses, old managed bind removed, '
+                  'HTTP/HTTPS Primary/Alias/301 and phpMyAdmin retained, private backup, '
+                  'idempotence, unassigned-IP refusal, local-health rollback, pending-DNS retry, '
+                  'and unchanged WordPress URLs/config/credentials/certificates.', flush=True)
+    finally:
+        try:
+            web._atomic_file(primary_config, original_config)
+            web.validate_reload()
+        finally:
+            for address in (previous_ip, replacement_ip):
+                subprocess.run(['ip', 'address', 'del', address + '/32', 'dev', 'lo'],
+                               check=False, capture_output=True)
+            if original_state is None:
+                network_state.unlink(missing_ok=True)
+            else:
+                core.atomic_json(network_state, json.loads(original_state))
+            subprocess.run(['systemctl', 'start', 'wpi-network.timer'], check=True)
+
+
 with mock.patch.object(core, 'check_dns', return_value=None), \
      mock.patch.object(WebStack, 'obtain_certificate', local_certificate):
     site, _ = install_with_redis_diagnostics(old, 'owner@example.com', admin='ciadmin', password='CiWordPressPassword123!')
@@ -1046,6 +1218,7 @@ with mock.patch.object(core, 'check_dns', return_value=None), \
     pma_acme.parent.mkdir(parents=True, exist_ok=True)
     pma_acme.write_text('ci-pma-proof')
     assert request(pma, '/.well-known/acme-challenge/wpi-pma-token', https=False)[2] == 'ci-pma-proof'
+    verify_same_vps_ip_change(restored, cache_peer)
     manager.remove_pma()
     manager.wp(restored, 'core', 'is-installed')
     assert manager.wp(restored, 'db', 'tables', '--all-tables-with-prefix').stdout == tables_before
@@ -1053,13 +1226,13 @@ with mock.patch.object(core, 'check_dns', return_value=None), \
     verify_denied(pma, https=False)
     verify_denied(pma, https=True)
     manager.web.validate_reload()
-    # Controller telemetry is expected to change every 15 seconds. Site state,
+    # Controller/network telemetry changes on its own schedule. Site state,
     # credentials and all other managed data must remain byte-for-byte intact.
     def persistent_state():
         return {str(path.relative_to(manager.data)): path.read_bytes()
                 for path in manager.data.rglob('*') if path.is_file()
                 and path.relative_to(manager.data).parts[0] != 'autotune'
-                and path.relative_to(manager.data).as_posix() != 'operation.lock'}
+                and path.relative_to(manager.data).as_posix() not in ('operation.lock', 'network.json')}
     state_before = persistent_state()
     reinstall_with_idle_panel()
     state_after = persistent_state()

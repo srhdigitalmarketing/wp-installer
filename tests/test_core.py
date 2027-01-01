@@ -80,6 +80,7 @@ class ManagerTests(unittest.TestCase):
         # FileEditor tests exercise config transactions; this command-boundary
         # fixture deliberately does not execute WP-CLI writes.
         self.editor_config = mock.patch.object(self.manager, '_site_file_editor_config').start()
+        self.network_enable = mock.patch.object(self.manager, 'enable_network').start()
 
     def test_primary_secondary_and_phpmyadmin_domains_are_unique(self):
         extra = {**self.site, "id": "123456abcdef", "primary": "other.example.com",
@@ -715,6 +716,7 @@ class ManagerTests(unittest.TestCase):
         with mock.patch.object(self.manager, 'optimize') as enable:
             self.manager.setup('nginx', 'mariadb')
         enable.assert_called_once_with()
+        self.network_enable.assert_called_once_with()
 
     def test_upgrade_installs_controller_preserving_site_and_database(self):
         cfg = self.manager.config

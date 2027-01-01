@@ -176,6 +176,23 @@ class Manager:
     def set_file_editor(self, identifier, enabled):
         return self.file_editor.apply(identifier, enabled)
 
+    @property
+    def network(self):
+        from .network import Network
+        return Network(self)
+
+    def network_status(self):
+        return self.network.status()
+
+    def change_server_ip(self, address=None):
+        return self.network.apply(address)
+
+    def network_tick(self):
+        return self.network.tick()
+
+    def enable_network(self):
+        return self.network.enable()
+
     def _site_file_editor_config(self, site, candidate=None):
         if 'file_editor_enabled' in site:
             return self.file_editor.overlay_config(site, candidate=candidate)
@@ -337,6 +354,7 @@ class Manager:
                     self.optimize()
                 elif not self.config.get('autotune_enabled'):
                     self.enable_autotune()
+                self.enable_network()
                 return self.config
         release = dict(line.strip().split('=', 1) for line in Path('/etc/os-release').read_text().splitlines()
                        if '=' in line)
@@ -411,6 +429,7 @@ class Manager:
         cfg['autotune_enabled'] = True
         atomic_json(self.data / 'config.json', cfg)
         self._install_performance_timer()
+        self.enable_network()
         return cfg
 
     def enable_autotune(self):
@@ -994,7 +1013,8 @@ class Manager:
         lines = []
         for service in ('nginx' if cfg['stack'] == 'nginx' else 'apache2',
                         'mariadb' if cfg['database'] == 'mariadb' else 'mysql',
-                        f'php{cfg["php_version"]}-fpm', 'certbot.timer', 'wpi-autotune.timer'):
+                        f'php{cfg["php_version"]}-fpm', 'certbot.timer', 'wpi-autotune.timer',
+                        'wpi-network.timer'):
             result = self.runner(['systemctl', 'is-active', service], check=False)
             lines.append(f'{service}: {"aktif" if result.returncode == 0 else "PERLU DIPERIKSA"}')
         report = self.autotune_status()

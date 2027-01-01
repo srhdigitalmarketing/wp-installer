@@ -395,6 +395,10 @@ class WebStack:
 
     def write_body_limits(self, sites, phpmyadmin=None):
         """Activate all managed body limits together, rolling back as a group."""
+        return self.write_managed_sites(sites, phpmyadmin)
+
+    def write_managed_sites(self, sites, phpmyadmin=None, verify=None):
+        """Activate managed vhosts, validating a caller's health check before commit."""
         changes = self.body_limit_contents(sites, phpmyadmin)
         self.available.mkdir(parents=True, exist_ok=True)
         self.enabled.mkdir(parents=True, exist_ok=True)
@@ -418,6 +422,8 @@ class WebStack:
                     link.symlink_to(target)
             if changes:
                 self.validate_reload()
+            if verify is not None:
+                verify()
         except BaseException:
             for name, (old, mode, old_link) in previous.items():
                 target, link = self.available / name, self.enabled / name
